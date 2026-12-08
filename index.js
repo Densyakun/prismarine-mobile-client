@@ -40,6 +40,7 @@ const Sky = require('./lib/sky')
 const SoundManager = require('./lib/sounds')
 const { getMobileControls } = require('./lib/mobile_controls')
 const { attachItemEntities } = require('./lib/item_entities')
+const { componentText, parseVersionMismatch, formatVersionMismatch } = require('./lib/version_mismatch')
 
 // Workaround for process.versions.node not existing in the browser
 process.versions.node = '14.0.0'
@@ -379,8 +380,30 @@ async function connect (options) {
   }
 
   const errorAbortController = new AbortController()
-  const handleError = (err) => {
+  const selectedVersion = typeof options.botVersion === 'string' && options.botVersion
+    ? options.botVersion
+    : 'auto'
+  let versionMismatchInfo = null
+
+  const showVersionMismatch = (info) => {
     if (errorAbortController.signal.aborted) return
+    // The protocol layer can report the mismatch before the raw disconnect
+    // packet arrives, without the parsed version. Prefer the detailed report.
+    if (versionMismatchInfo && (versionMismatchInfo.requiredVersion || !info.requiredVersion)) return
+    versionMismatchInfo = info
+    console.log('Version mismatch detected:', info)
+    loadingScreen.status = formatVersionMismatch(info, selectedVersion)
+    loadingScreen.style = 'display: block;'
+    loadingScreen.hasError = true
+  }
+
+  const handleError = (err) => {
+    if (errorAbortController.signal.aborted || versionMismatchInfo) return
+    const mismatch = parseVersionMismatch(err)
+    if (mismatch) {
+      showVersionMismatch(mismatch)
+      return
+    }
     console.log('Encountered error!', err)
     const message = err && err.message ? err.message : err
     loadingScreen.status = `Error encountered. Error message: ${message}. Please reload the page`
@@ -402,9 +425,24 @@ async function connect (options) {
 
   bot.on('error', handleError)
 
+  // Login-state disconnects carry the exact "Incompatible client! Please use
+  // <version>" text from the server. Read it directly so the player is told
+  // which version to choose instead of only seeing a generic disconnect.
+  if (bot._client) {
+    bot._client.on('disconnect', (packet) => {
+      const mismatch = parseVersionMismatch(packet && packet.reason)
+      if (mismatch) showVersionMismatch(mismatch)
+    })
+  }
+
   bot.on('kicked', (kickReason) => {
     console.log('User was kicked!', kickReason)
-    loadingScreen.status = `The Minecraft server kicked you. Kick reason: ${kickReason}. Please reload the page to rejoin`
+    const mismatch = parseVersionMismatch(kickReason)
+    if (mismatch) {
+      showVersionMismatch(mismatch)
+      return
+    }
+    loadingScreen.status = `The Minecraft server kicked you. Kick reason: ${componentText(kickReason)}. Please reload the page to rejoin`
     loadingScreen.style = 'display: block;'
     loadingScreen.hasError = true
   })
@@ -412,6 +450,17 @@ async function connect (options) {
   bot.on('end', (endReason) => {
     console.log('disconnected for', endReason)
     if (endReason === 'disconnect.quitting') return
+    if (versionMismatchInfo) {
+      loadingScreen.status = formatVersionMismatch(versionMismatchInfo, selectedVersion)
+      loadingScreen.style = 'display: block;'
+      loadingScreen.hasError = true
+      return
+    }
+    const mismatch = parseVersionMismatch(endReason)
+    if (mismatch) {
+      showVersionMismatch(mismatch)
+      return
+    }
     loadingScreen.status = `You have been disconnected from the server. End reason: ${endReason}. Please reload the page to rejoin`
     loadingScreen.style = 'display: block;'
     loadingScreen.hasError = true
