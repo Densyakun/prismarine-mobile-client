@@ -41,6 +41,8 @@ const SoundManager = require('./lib/sounds')
 const { getMobileControls } = require('./lib/mobile_controls')
 const { attachItemEntities } = require('./lib/item_entities')
 const { componentText, parseVersionMismatch, formatVersionMismatch } = require('./lib/version_mismatch')
+const { requestPointerLock } = require('./lib/pointer_lock')
+const { attachBlockRenderLog } = require('./lib/block_render_log')
 
 // Workaround for process.versions.node not existing in the browser
 process.versions.node = '14.0.0'
@@ -125,6 +127,7 @@ let currentBot = null
 let inGame = false
 let creativeFlying = false
 let lastJumpTap = 0
+let lastForwardTap = 0
 
 const ABILITY_INVULNERABLE = 0x01
 const ABILITY_FLYING = 0x02
@@ -145,6 +148,41 @@ function sendCreativeAbilities (bot, flying) {
   } catch (e) {}
 }
 
+// Vanilla creative flight reaches roughly 10.9 blocks/s (21.8 while sprinting)
+// with the default flyingSpeed of 0.05. prismarine-physics has no flying branch,
+// so drive the velocity ourselves instead of only overriding velocity.y.
+const CREATIVE_FLY_SPEED_FACTOR = 11
+
+function updateCreativeFlightVelocity (bot) {
+  const forward = (bot.controlState.forward ? 1 : 0) - (bot.controlState.back ? 1 : 0)
+  const strafe = (bot.controlState.right ? 1 : 0) - (bot.controlState.left ? 1 : 0)
+  const vertical = (bot.controlState.jump ? 1 : 0) - (bot.controlState.sneak ? 1 : 0)
+
+  let vx = 0
+  let vz = 0
+  if (forward || strafe) {
+    const yaw = Math.PI - bot.entity.yaw
+    const sin = Math.sin(yaw)
+    const cos = Math.cos(yaw)
+    vx = -(strafe * cos + forward * sin)
+    vz = forward * cos - strafe * sin
+  }
+
+  const length = Math.hypot(vx, vertical, vz)
+  if (length < 0.01) {
+    bot.entity.velocity.set(0, 0, 0)
+    return
+  }
+
+  const flyingSpeed = (bot.abilities && bot.abilities.flyingSpeed) || 0.05
+  const speed = flyingSpeed * CREATIVE_FLY_SPEED_FACTOR * (bot.controlState.sprint ? 2 : 1)
+  bot.entity.velocity.set(
+    vx / length * speed,
+    vertical / length * speed,
+    vz / length * speed
+  )
+}
+
 function setCreativeFlying (on) {
   const bot = currentBot
   if (!bot || !bot.creative) return
@@ -154,10 +192,10 @@ function setCreativeFlying (on) {
   try {
     if (on) {
       bot.creative.startFlying()
-      if (bot.entity && bot.entity.velocity) bot.entity.velocity.y = 0
+      if (bot.entity && bot.entity.velocity) bot.entity.velocity.set(0, 0, 0)
     } else {
       bot.creative.stopFlying()
-      if (bot.entity && bot.entity.velocity) bot.entity.velocity.y = 0
+      if (bot.entity && bot.entity.velocity) bot.entity.velocity.set(0, 0, 0)
     }
   } catch (e) {}
   sendCreativeAbilities(bot, on)
@@ -421,6 +459,7 @@ async function connect (options) {
   currentBot = bot
   creativeFlying = false
   lastJumpTap = 0
+  lastForwardTap = 0
   hud.preload(bot)
 
   bot.on('error', handleError)
@@ -491,6 +530,7 @@ async function connect (options) {
     })
 
     viewer.setVersion(version)
+    attachBlockRenderLog({ bot, registry: bot.registry, version })
     sky = new Sky(viewer, viewDistance)
     sky.bindBot(bot)
     sky.setRenderDistance(viewDistance)
@@ -625,7 +665,7 @@ async function connect (options) {
     document.addEventListener('mousedown', (e) => {
       if (inventoryScreen.style.display === 'block') return
       if (!chat.inChat && !gameMenu.inMenu && !isMobileLike()) {
-        renderer.domElement.requestPointerLock()
+        requestPointerLock(renderer.domElement)
       }
     })
 
@@ -679,9 +719,16 @@ async function connect (options) {
             case 'KeyS':
               bot.setControlState('back', true)
               break
-            case 'KeyW':
+            case 'KeyW': {
+              if (!e.repeat) {
+                const now = performance.now()
+                // Vanilla starts sprinting when W is double-tapped.
+                if (now - lastForwardTap < 300) bot.setControlState('sprint', true)
+                lastForwardTap = now
+              }
               bot.setControlState('forward', true)
               break
+            }
           }
         }
       })
@@ -711,6 +758,8 @@ async function connect (options) {
               break
             case 'KeyW':
               bot.setControlState('forward', false)
+              // Sprinting only lasts while moving forward, like vanilla.
+              if (!e.ctrlKey && !e.metaKey) bot.setControlState('sprint', false)
               break
           }
         }
@@ -747,11 +796,7 @@ async function connect (options) {
 
     bot.on('physicsTick', () => {
       if (!creativeFlying || currentBot !== bot) return
-      const speed = bot.controlState.sprint ? 0.28 : 0.18
-      let vy = 0
-      if (bot.controlState.jump) vy += speed
-      if (bot.controlState.sneak) vy -= speed
-      bot.entity.velocity.y = vy
+      updateCreativeFlightVelocity(bot)
     })
 
     bot.on('game', () => {
