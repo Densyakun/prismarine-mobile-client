@@ -551,9 +551,48 @@ async function connect (options) {
     cursor = localCursor
     window.cursor = cursor
 
+    // Vanilla interpolates the camera between physics ticks with a linear
+    // partial tick. The viewer's 50ms Tween added easing and lagged behind the
+    // player, which made movement feel different and misaligned the crosshair
+    // with the raycast. Drive the camera ourselves and reuse its exact position
+    // for targeting.
+    const CAMERA_TICK_MS = 50
+    const STANDING_EYE_HEIGHT = 1.62
+    const SNEAKING_EYE_HEIGHT = 1.27
+    const cameraFrom = new THREE.Vector3()
+    const cameraTo = new THREE.Vector3()
+    const eyeWorld = new THREE.Vector3()
+    let cameraInitialized = false
+    let cameraTickTime = performance.now()
+
+    const eyeHeight = () => bot.controlState.sneak ? SNEAKING_EYE_HEIGHT : STANDING_EYE_HEIGHT
+
+    function updateCameraTarget () {
+      if (!bot.entity || !bot.entity.position) return
+      const p = bot.entity.position
+      const target = new THREE.Vector3(p.x, p.y + eyeHeight(), p.z)
+      if (!cameraInitialized || viewer.camera.position.distanceTo(target) > 8) {
+        cameraFrom.copy(target)
+        cameraTo.copy(target)
+        cameraInitialized = true
+      } else {
+        cameraFrom.copy(viewer.camera.position)
+        cameraTo.copy(target)
+      }
+      cameraTickTime = performance.now()
+    }
+
     animate = () => {
       window.requestAnimationFrame(animate)
+      const inVR = renderer.xr && renderer.xr.isPresenting
+      if (cameraInitialized && !inVR) {
+        const alpha = Math.min(1, Math.max(0, (performance.now() - cameraTickTime) / CAMERA_TICK_MS))
+        viewer.camera.position.lerpVectors(cameraFrom, cameraTo, alpha)
+      }
       viewer.update()
+      if (inVR) viewer.camera.getWorldPosition(eyeWorld)
+      else eyeWorld.copy(viewer.camera.position)
+      localCursor.setEyePosition(eyeWorld)
       localCursor.update(bot)
       if (sky) sky.frame(viewer.camera)
       debugMenu.cursorBlock = localCursor.cursorBlock
@@ -568,10 +607,12 @@ async function connect (options) {
 
     // Bot position callback
     function botPosition () {
-      viewer.setFirstPersonCamera(bot.entity.position, bot.entity.yaw, bot.entity.pitch)
+      updateCameraTarget()
+      viewer.setFirstPersonCamera(null, bot.entity.yaw, bot.entity.pitch)
       worldView.updatePosition(bot.entity.position)
     }
     bot.on('move', botPosition)
+    bot.on('forcedMove', botPosition)
     botPosition()
 
     loadingScreen.status = 'Setting callbacks'
